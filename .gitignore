@@ -1,0 +1,16 @@
+jobs/
+output/
+work/
+*.mp4
+*.wav
+*.flac
+kaggle.json
+credentials.json
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+third_party/
+*.egg-info/
+.DS_Store

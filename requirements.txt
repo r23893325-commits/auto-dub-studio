@@ -1,0 +1,14 @@
+# Mutually compatible pins for Kaggle T4 x2 (Python 3.10-3.12 + preinstalled CUDA PyTorch)
+huggingface-hub>=0.34.0,<1.0
+transformers==4.57.3
+accelerate==1.12.0
+diffusers>=0.35.0,<0.40.0
+qwen-tts>=0.1.0,<0.2.0
+demucs==4.0.1
+soundfile>=0.12.1
+librosa>=0.10.2
+scipy>=1.11.4
+pydub>=0.25.1
+einops>=0.8.0
+sox>=1.4.1
+audioop-lts>=0.2.1; python_version >= "3.13"
