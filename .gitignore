@@ -14,3 +14,5 @@ venv/
 third_party/
 *.egg-info/
 .DS_Store
+!sfx_vault/*.wav
+!bgm_vault/*.wav
