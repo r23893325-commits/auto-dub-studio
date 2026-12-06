@@ -102,6 +102,79 @@ def _load_audioldm2():
     return pipe.to(device)
 
 
+def _apply_studio_sfx_polish(
+    in_wav: Path,
+    dst_wav: Path,
+    final_dur: float,
+    *,
+    trim_to_dur: bool = False,
+) -> float:
+    """Apply smooth qsin fade-in/out, 60Hz highpass, and soft limiter polish via FFmpeg."""
+    dur = max(0.05, float(final_dur))
+    fade_in_d = min(0.015, dur * 0.25)
+    fade_out_d = min(0.25, max(0.10, dur * 0.25))
+    if fade_out_d > dur * 0.45:
+        fade_out_d = max(0.02, dur * 0.45)
+    fade_out_st = max(0.0, dur - fade_out_d)
+
+    af_chain = (
+        f"highpass=f=60,"
+        f"alimiter=limit=0.92,"
+        f"afade=t=in:st=0:d={fade_in_d:.6f}:curve=qsin,"
+        f"afade=t=out:st={fade_out_st:.6f}:d={fade_out_d:.6f}:curve=qsin"
+    )
+    cmd = ["ffmpeg", "-y", "-i", str(in_wav)]
+    if trim_to_dur:
+        cmd.extend(["-t", f"{dur:.6f}"])
+    cmd.extend(
+        [
+            "-af",
+            af_chain,
+            "-ar",
+            str(TARGET_SR),
+            "-ac",
+            "2",
+            "-acodec",
+            "pcm_s16le",
+            str(dst_wav),
+        ]
+    )
+    run_cmd(cmd)
+    return get_duration(dst_wav)
+
+
+def _process_vault_sfx(
+    src_wav: Path,
+    dst_wav: Path,
+    cue: dict,
+    tmp_dir: Path,
+    cue_id: str,
+) -> tuple[float, float]:
+    """Keep natural 1.0x speed/pitch, 20ms pre-roll, 120ms tail post-roll, safety cap, and studio fades."""
+    trimmed_wav = tmp_dir / f"{cue_id}_vault_trim.wav"
+    _, cur_dur = hard_trim_leading_silence(
+        src_wav,
+        trimmed_wav,
+        threshold_db=-45.0,
+        target_sr=TARGET_SR,
+        channels=2,
+        trim_tail=True,
+        tail_threshold_db=-42.0,
+        pre_roll_ms=20.0,
+        fade_in_ms=15.0,
+        post_roll_ms=120.0,
+    )
+
+    max_dur_val = float(cue["max_dur"]) if cue.get("max_dur") is not None else 2.8
+    dur_val = float(cue["dur"]) if cue.get("dur") is not None else 1.8
+    cap_dur = max(max_dur_val, dur_val, 1.5)
+
+    exceeds_cap = cur_dur > cap_dur
+    final_dur = cap_dur if exceeds_cap else cur_dur
+    actual_dur = _apply_studio_sfx_polish(trimmed_wav, dst_wav, final_dur, trim_to_dur=exceeds_cap)
+    return actual_dur, cap_dur
+
+
 def _lock_sfx_duration(
     src_wav: Path,
     dst_wav: Path,
@@ -109,7 +182,7 @@ def _lock_sfx_duration(
     tmp_dir: Path,
     cue_id: str,
 ) -> float:
-    """Trim leading silence (-45dB), then stretch (0.75x-1.35x) or trim with 20ms fade-out."""
+    """Trim silence with 20ms pre-roll + 120ms post-roll, fit duration cleanly, and apply studio fades."""
     trimmed_wav = tmp_dir / f"{cue_id}_leadtrim.wav"
     _, cur_dur = hard_trim_leading_silence(
         src_wav,
@@ -117,28 +190,15 @@ def _lock_sfx_duration(
         threshold_db=-45.0,
         target_sr=TARGET_SR,
         channels=2,
+        trim_tail=True,
+        tail_threshold_db=-42.0,
+        pre_roll_ms=20.0,
+        fade_in_ms=15.0,
+        post_roll_ms=120.0,
     )
 
     if target_dur_sec is None or target_dur_sec <= 0.05:
-        fade_start = max(0.0, cur_dur - 0.020)
-        run_cmd(
-            [
-                "ffmpeg",
-                "-y",
-                "-i",
-                str(trimmed_wav),
-                "-af",
-                f"afade=t=out:st={fade_start:.6f}:d=0.020",
-                "-ar",
-                str(TARGET_SR),
-                "-ac",
-                "2",
-                "-acodec",
-                "pcm_s16le",
-                str(dst_wav),
-            ]
-        )
-        return get_duration(dst_wav)
+        return _apply_studio_sfx_polish(trimmed_wav, dst_wav, cur_dur, trim_to_dur=False)
 
     tempo_factor = cur_dur / target_dur_sec if target_dur_sec > 0 else 1.0
     working_wav = trimmed_wav
@@ -153,31 +213,17 @@ def _lock_sfx_duration(
             threshold_db=-45.0,
             target_sr=TARGET_SR,
             channels=2,
+            trim_tail=True,
+            tail_threshold_db=-42.0,
+            pre_roll_ms=20.0,
+            fade_in_ms=15.0,
+            post_roll_ms=120.0,
         )
         working_wav = retrimmed_wav
 
-    clip_dur = min(cur_dur, target_dur_sec) if cur_dur > target_dur_sec else cur_dur
-    fade_d = min(0.020, clip_dur * 0.25)
-    fade_start = max(0.0, clip_dur - fade_d)
-
-    cmd = ["ffmpeg", "-y", "-i", str(working_wav)]
-    if cur_dur > target_dur_sec:
-        cmd.extend(["-t", f"{target_dur_sec:.6f}"])
-    cmd.extend(
-        [
-            "-af",
-            f"afade=t=out:st={fade_start:.6f}:d={fade_d:.6f}",
-            "-ar",
-            str(TARGET_SR),
-            "-ac",
-            "2",
-            "-acodec",
-            "pcm_s16le",
-            str(dst_wav),
-        ]
-    )
-    run_cmd(cmd)
-    return get_duration(dst_wav)
+    exceeds_target = cur_dur > target_dur_sec
+    clip_dur = target_dur_sec if exceeds_target else cur_dur
+    return _apply_studio_sfx_polish(working_wav, dst_wav, clip_dur, trim_to_dur=exceeds_target)
 
 
 def _third_party_cache_dir() -> Path:
@@ -466,7 +512,7 @@ def generate_sfx_tracks(
             del pipe
             cleanup_vram()
 
-    # Trim leading silence (-45dB) and lock durations for every SFX cue
+    # Trim silence with pre/post-roll, preserve natural vault duration, and polish every SFX cue
     ready_paths: dict[str, Path] = {}
     for cue in cues:
         cue_id = str(cue["id"])
@@ -474,17 +520,28 @@ def generate_sfx_tracks(
         dst = ready_dir / f"{cue_id}.wav"
         start_ms = int(cue["exact_start_ms"])
         end_ms = cue.get("exact_end_ms")
-        target_dur = ((int(end_ms) - start_ms) / 1000.0) if end_ms is not None else None
+        is_vault = str(cue.get("sfx_source", "")).startswith("vault:")
 
-        final_dur = _lock_sfx_duration(src, dst, target_dur, tmp_dir, cue_id)
-        if end_ms is None:
+        if is_vault:
+            final_dur, cap_dur = _process_vault_sfx(src, dst, cue, tmp_dir, cue_id)
             cue["exact_end_ms"] = start_ms + int(round(final_dur * 1000.0))
-        cue["final_sfx_dur_ms"] = int(round(final_dur * 1000.0))
-        ready_paths[cue_id] = dst
-        print(
-            f"[Stage 4] SFX {cue_id} [{cue.get('sfx_source')}]: "
-            f"start={start_ms}ms, dur={final_dur:.3f}s (target={target_dur})"
-        )
+            cue["final_sfx_dur_ms"] = int(round(final_dur * 1000.0))
+            ready_paths[cue_id] = dst
+            print(
+                f"[Stage 4] SFX {cue_id} [{cue.get('sfx_source')}]: "
+                f"start={start_ms}ms, dur={final_dur:.3f}s (natural vault, cap={cap_dur:.2f}s)"
+            )
+        else:
+            target_dur = ((int(end_ms) - start_ms) / 1000.0) if end_ms is not None else None
+            final_dur = _lock_sfx_duration(src, dst, target_dur, tmp_dir, cue_id)
+            if end_ms is None:
+                cue["exact_end_ms"] = start_ms + int(round(final_dur * 1000.0))
+            cue["final_sfx_dur_ms"] = int(round(final_dur * 1000.0))
+            ready_paths[cue_id] = dst
+            print(
+                f"[Stage 4] SFX {cue_id} [{cue.get('sfx_source')}]: "
+                f"start={start_ms}ms, dur={final_dur:.3f}s (target={target_dur})"
+            )
 
     foley_bed_path = _run_mmaudio_foley_subprocess(
         Path(muted_video_path),

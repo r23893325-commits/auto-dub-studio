@@ -166,11 +166,15 @@ def hard_trim_leading_silence(
     channels: Optional[int] = None,
     trim_tail: bool = True,
     tail_threshold_db: float = -55.0,
+    pre_roll_ms: float = 20.0,
+    fade_in_ms: float = 15.0,
+    post_roll_ms: float = 25.0,
 ) -> tuple[int, float]:
-    """Resample to target_sr first, then slice at the exact first sample above threshold_db.
+    """Resample to target_sr first, trim silence with pre/post-roll, and apply a gentle fade-in.
 
-    Resampling prior to trimming prevents interpolation pre-ring from recreating leading
-    low-level samples. Returns (trimmed_leading_samples, final_duration_sec).
+    Keeps pre_roll_ms before the first sample above threshold_db (clamped to index 0) and applies
+    a quarter-sine fade_in_ms ramp to prevent starting clicks/pops. Returns
+    (trimmed_leading_samples, final_duration_sec).
     """
     import numpy as np
     import soundfile as sf
@@ -218,7 +222,9 @@ def hard_trim_leading_silence(
         thresh = abs_thresh if peak >= abs_thresh * 2.0 else max(1e-6, peak * abs_thresh)
 
         above = np.flatnonzero(envelope > thresh)
-        start_idx = int(above[0]) if above.size > 0 else 0
+        first_hit = int(above[0]) if above.size > 0 else 0
+        pre_roll_samples = max(0, int(round((pre_roll_ms / 1000.0) * sr)))
+        start_idx = max(0, first_hit - pre_roll_samples)
 
         end_idx = audio.shape[0]
         if trim_tail and above.size > 0:
@@ -226,12 +232,20 @@ def hard_trim_leading_silence(
             tail_thresh = tail_abs if peak >= tail_abs * 2.0 else max(1e-6, peak * tail_abs)
             above_tail = np.flatnonzero(envelope > tail_thresh)
             if above_tail.size > 0:
-                guard = int(0.025 * sr)
+                guard = max(0, int(round((post_roll_ms / 1000.0) * sr)))
                 end_idx = min(audio.shape[0], int(above_tail[-1]) + 1 + guard)
 
-        trimmed = audio[start_idx:end_idx]
+        if end_idx <= start_idx:
+            end_idx = audio.shape[0]
+
+        trimmed = audio[start_idx:end_idx].copy()
         if trimmed.shape[0] == 0:
-            trimmed = audio[start_idx:]
+            trimmed = audio[start_idx:].copy()
+
+        fade_samples = min(trimmed.shape[0], max(0, int(round((fade_in_ms / 1000.0) * sr))))
+        if fade_samples > 1:
+            ramp = np.sin(np.linspace(0.0, 0.5 * np.pi, fade_samples, dtype=np.float32))
+            trimmed[:fade_samples] *= ramp[:, None]
 
         sf.write(str(out_p), trimmed, sr, subtype="PCM_16")
         return start_idx, float(trimmed.shape[0] / sr)
